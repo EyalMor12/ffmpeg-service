@@ -36,6 +36,26 @@ if (process.env.GCP_CREDS_BASE64) {
   });
 }
 
+// Send callback to Base44 with retry (3 attempts) — ensures a final status always arrives.
+// Works for both success and failure payloads. Prevents stuck playlists on transient errors.
+async function sendCallbackWithRetry(callbackUrl, payload, label) {
+  if (!callbackUrl) return;
+  const delays = [0, 2000, 5000]; // immediate, then 2s, then 5s
+  for (let attempt = 0; attempt < delays.length; attempt++) {
+    try {
+      await axios.post(callbackUrl, { isCallback: true, ...payload });
+      console.log(`[${label}] Callback notified (attempt ${attempt + 1})`);
+      return;
+    } catch (e) {
+      console.error(`[${label}] Callback attempt ${attempt + 1} failed:`, e.message);
+      if (attempt < delays.length - 1) {
+        await new Promise(r => setTimeout(r, delays[attempt + 1]));
+      }
+    }
+  }
+  console.error(`[${label}] All callback attempts exhausted`);
+}
+
 // Delete a GCS file by its public URL
 async function deleteGcsFileByUrl(bucket, publicUrl) {
   try {
@@ -141,7 +161,7 @@ app.post('/merge-video', async (req, res) => {
         '[0:a]volume=0.8[vid_a];[1:a]volume=1.5[rec_a];[vid_a][rec_a]amerge=inputs=2,pan=stereo|c0<c0+c2|c1<c1+c2[a_out]',
         '-map', '0:v',
         '-map', '[a_out]',
-        ...(subtitleStyle ? ['-vf', subtitleStyle, '-c:v', 'libx264', '-preset', 'fast', '-crf', '23'] : ['-c:v', 'copy']),
+        ...(subtitleStyle ? ['-vf', subtitleStyle, '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '23'] : ['-c:v', 'copy']),
         '-c:a', 'aac',
         '-b:a', '192k',
         '-shortest',
@@ -190,16 +210,8 @@ app.post('/merge-video', async (req, res) => {
       try { fs.unlinkSync(p); } catch (e) {}
     });
 
-    // Notify callback
-    if (callbackUrl) {
-      try {
-        console.log(`Calling callback: ${callbackUrl}`);
-        await axios.post(callbackUrl, { playlistId, isCallback: true, mergedVideoUrl: publicUrl });
-        console.log('Callback notified successfully');
-      } catch (e) {
-        console.error('Callback notification failed:', e.message);
-      }
-    }
+    // Notify callback (with retry)
+    await sendCallbackWithRetry(callbackUrl, { playlistId, mergedVideoUrl: publicUrl, success: true }, 'merge-video');
 
   } catch (error) {
     console.error('Error during background processing:', error);
@@ -207,6 +219,9 @@ app.post('/merge-video', async (req, res) => {
     [videoPath, audioPath, outputPath].forEach(p => {
       try { fs.unlinkSync(p); } catch (e) { }
     });
+
+    // Notify callback of failure (with retry) — prevents stuck playlists
+    await sendCallbackWithRetry(callbackUrl, { playlistId, success: false, error: error.message || String(error) }, 'merge-video-FAIL');
   }
 });
 
@@ -538,21 +553,16 @@ app.post('/concat-clips', async (req, res) => {
       try { fs.unlinkSync(p); } catch (e) {}
     });
 
-    // Notify callback
-    if (callbackUrl) {
-      try {
-        console.log(`[concat-clips] Calling callback: ${callbackUrl}`);
-        await axios.post(callbackUrl, { playlistId, isCallback: true, videoUrl: publicUrl });
-        console.log('[concat-clips] Callback notified successfully');
-      } catch (e) {
-        console.error('[concat-clips] Callback notification failed:', e.message);
-      }
-    }
+    // Notify callback (with retry)
+    await sendCallbackWithRetry(callbackUrl, { playlistId, videoUrl: publicUrl, success: true }, 'concat-clips');
 
   } catch (error) {
     console.error('[concat-clips] Error:', error);
     clipPaths.forEach(p => { try { fs.unlinkSync(p); } catch (e) {} });
     try { fs.unlinkSync(outputPath); } catch (e) {}
+
+    // Notify callback of failure (with retry) — prevents stuck playlists
+    await sendCallbackWithRetry(callbackUrl, { playlistId, success: false, error: error.message || String(error) }, 'concat-clips-FAIL');
   }
 });
 
@@ -609,7 +619,7 @@ async function processFreezeAudioWithVideo({ videoUrl, audioUrl, subtitlesUrl, f
           '-ss', String(videoPos),
           '-i', videoPath,
           '-t', String(duration),
-          '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '23',
           '-c:a', 'aac', '-b:a', '128k',
           '-y', normalPath
         ], `normal-seg-${segIdx}`);
@@ -651,7 +661,7 @@ async function processFreezeAudioWithVideo({ videoUrl, audioUrl, subtitlesUrl, f
       await runFFmpeg([
         '-ss', String(videoPos),
         '-i', videoPath,
-        '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '23',
         '-c:a', 'aac', '-b:a', '128k',
         '-y', tailPath
       ], `tail-seg-${segIdx}`);
@@ -692,7 +702,7 @@ async function processFreezeAudioWithVideo({ videoUrl, audioUrl, subtitlesUrl, f
       '-filter_complex', '[0:a]volume=0.8[vid_a];[1:a]volume=1.5[rec_a];[vid_a][rec_a]amerge=inputs=2,pan=stereo|c0<c0+c2|c1<c1+c2[a_out]',
       '-map', '0:v',
       '-map', '[a_out]',
-      ...(subtitleStyle ? ['-vf', subtitleStyle, '-c:v', 'libx264', '-preset', 'fast', '-crf', '23'] : ['-c:v', 'copy']),
+      ...(subtitleStyle ? ['-vf', subtitleStyle, '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '23'] : ['-c:v', 'copy']),
       '-c:a', 'aac', '-b:a', '192k',
       '-shortest',
       '-y', outputPath
@@ -714,16 +724,16 @@ async function processFreezeAudioWithVideo({ videoUrl, audioUrl, subtitlesUrl, f
     [...segPaths, segListPath, concatPath, videoPath, audioPath, outputPath].forEach(p => { try { fs.unlinkSync(p); } catch (e) {} });
     if (subtitlesUrl) { try { fs.unlinkSync(subtitlesPath); } catch (e) {} }
 
-    // 9. Callback
-    if (callbackUrl) {
-      await axios.post(callbackUrl, { playlistId, isCallback: true, mergedVideoUrl: publicUrl });
-      console.log('[FREEZE] Callback notified');
-    }
+    // 9. Callback (with retry)
+    await sendCallbackWithRetry(callbackUrl, { playlistId, mergedVideoUrl: publicUrl, success: true }, 'FREEZE');
 
   } catch (err) {
     console.error('[FREEZE] processFreezeAudioWithVideo error:', err);
     segPaths.forEach(p => { try { fs.unlinkSync(p); } catch (e) {} });
     [videoPath, audioPath, outputPath, segListPath].forEach(p => { try { fs.unlinkSync(p); } catch (e) {} });
+
+    // Notify callback of failure (with retry) — prevents stuck playlists
+    await sendCallbackWithRetry(callbackUrl, { playlistId, success: false, error: err.message || String(err) }, 'FREEZE-FAIL');
   }
 }
 
