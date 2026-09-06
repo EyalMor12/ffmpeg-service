@@ -100,10 +100,15 @@ app.post('/merge-video', async (req, res) => {
   const outputPath = path.join(tempDir, `merged_${playlistId}.mp4`);
 
   try {
-    console.log(`Starting merge for playlist ${playlistId}`);
+    const tStart = Date.now();
+    console.log(`[DIAG] Starting merge for playlist ${playlistId} at ${new Date(tStart).toISOString()}`);
+    console.log(`[DIAG] videoUrl=${videoUrl}`);
+    console.log(`[DIAG] audioUrl=${audioUrl}`);
+    console.log(`[DIAG] subtitlesUrl=${subtitlesUrl || '(none)'}`);
 
     // Download video and audio (and subtitles if provided)
-    console.log('Downloading video and audio files...');
+    console.log('[DIAG] Phase 1: requesting headers (axios.get)...');
+    const tHeadersStart = Date.now();
     const downloads = [
       axios.get(videoUrl, { responseType: 'stream' }),
       axios.get(audioUrl, { responseType: 'stream' })
@@ -112,23 +117,32 @@ app.post('/merge-video', async (req, res) => {
       downloads.push(axios.get(subtitlesUrl, { responseType: 'stream' }));
     }
     const [videoRes, audioRes, subtitlesRes] = await Promise.all(downloads);
+    console.log(`[DIAG] Phase 1 DONE: headers received in ${Date.now() - tHeadersStart}ms`);
+    console.log(`[DIAG]   video headers: content-length=${videoRes.headers['content-length'] || '?'}`);
+    console.log(`[DIAG]   audio headers: content-length=${audioRes.headers['content-length'] || '?'}`);
 
+    console.log('[DIAG] Phase 2: piping video body to disk...');
+    const tVideoBody = Date.now();
     await new Promise((resolve, reject) => {
       videoRes.data.pipe(fs.createWriteStream(videoPath))
-        .on('finish', resolve)
+        .on('finish', () => { console.log(`[DIAG] Phase 2 DONE: video body saved in ${Date.now() - tVideoBody}ms, size=${fs.statSync(videoPath).size} bytes`); resolve(); })
         .on('error', reject);
     });
 
+    console.log('[DIAG] Phase 3: piping audio body to disk...');
+    const tAudioBody = Date.now();
     await new Promise((resolve, reject) => {
       audioRes.data.pipe(fs.createWriteStream(audioPath))
-        .on('finish', resolve)
+        .on('finish', () => { console.log(`[DIAG] Phase 3 DONE: audio body saved in ${Date.now() - tAudioBody}ms, size=${fs.statSync(audioPath).size} bytes`); resolve(); })
         .on('error', reject);
     });
 
     if (subtitlesRes) {
+      console.log('[DIAG] Phase 4: piping subtitles body to disk...');
+      const tSubBody = Date.now();
       await new Promise((resolve, reject) => {
         subtitlesRes.data.pipe(fs.createWriteStream(subtitlesPath))
-          .on('finish', resolve)
+          .on('finish', () => { console.log(`[DIAG] Phase 4 DONE: subtitles body saved in ${Date.now() - tSubBody}ms, size=${fs.statSync(subtitlesPath).size} bytes`); resolve(); })
           .on('error', reject);
       });
       console.log('Subtitles downloaded:', subtitlesPath);
@@ -146,6 +160,7 @@ app.post('/merge-video', async (req, res) => {
       console.log('Subtitles RTL markers applied');
     }
 
+    console.log(`[DIAG] All downloads complete in ${Date.now() - tStart}ms total. Starting FFmpeg merge...`);
     console.log('Files downloaded, starting FFmpeg merge...');
 
     // Subtitle style (matching Preview appearance)
