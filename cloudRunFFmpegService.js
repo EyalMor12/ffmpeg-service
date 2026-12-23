@@ -625,6 +625,10 @@ async function processFreezeAudioWithVideo({ videoUrl, audioUrl, subtitlesUrl, f
       const seg = sorted[i];
       const freezeAt = seg.videoTime;
       const freezeDur = seg.audioDuration;
+      const isSlowMo = seg.type === 'slowmo';
+      const slowRate = isSlowMo ? Math.min(1, Math.max(0.5, seg.rate || 0.5)) : 0;
+      // How much of the source video a slow-motion segment consumes (half at 0.5x)
+      const slowSrcLen = isSlowMo ? freezeDur * slowRate : 0;
 
       // 1. Normal playback segment from videoPos → freezeAt
       if (freezeAt > videoPos + 0.05) {
@@ -642,7 +646,29 @@ async function processFreezeAudioWithVideo({ videoUrl, audioUrl, subtitlesUrl, f
         segIdx++;
       }
 
-      // 2. Frozen still: שלב א' — חילוץ frame יחיד כ-PNG
+      // 2a. Slow motion: re-encode the source range stretched to freezeDur seconds.
+      // The video is slowed with setpts, the original audio is slowed with atempo
+      // (pitch preserved) and lowered here so that after the global 0.8 gain applied
+      // in the final mix it ends up at ~0.5, under the commentary.
+      if (isSlowMo) {
+        const slowPath = path.join(tempDir, `fseg_slow_${playlistId}_${segIdx}.mp4`);
+        await runFFmpeg([
+          '-ss', String(freezeAt),
+          '-t', String(slowSrcLen), // input limit — the output is stretched by setpts
+          '-i', videoPath,
+          '-vf', `setpts=${(1 / slowRate).toFixed(4)}*PTS`,
+          '-af', `atempo=${slowRate},volume=${(0.5 / 0.8).toFixed(3)}`,
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '23',
+          '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+          '-y', slowPath
+        ], `slowmo-seg-${segIdx}`);
+        segPaths.push(slowPath);
+        segIdx++;
+        videoPos = freezeAt + slowSrcLen;
+        continue;
+      }
+
+      // 2b. Frozen still: שלב א' — חילוץ frame יחיד כ-PNG
       const stillPngPath = path.join(tempDir, `fseg_still_${playlistId}_${segIdx}.png`);
       const stillPath = path.join(tempDir, `fseg_still_${playlistId}_${segIdx}.mp4`);
       await runFFmpeg([
