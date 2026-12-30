@@ -293,17 +293,19 @@ async function createIntroWithSponsorVideo(introImageUrl, sponsorVideoUrl, outpu
   return new Promise((resolve, reject) => {
     // Composite: top half = intro image (cropped to 1920x540), bottom half = sponsor video (scaled to 1920x540)
     // Audio: use sponsor's audio if present, otherwise silent track (anullsrc) so concat keeps audio consistent.
+    // The sponsor clip plays ONCE. If it is shorter than the intro slide, tpad holds its last
+    // frame (stop_mode=clone) instead of restarting it, and apad keeps the audio running so the
+    // slide is never cut short. '-t' alone sets the exact slide length.
     const preOutputArgs = [
       '-filter_complex',
-      '[0:v]crop=1920:540:0:0[top];[1:v]scale=1920:540:force_original_aspect_ratio=decrease,pad=1920:540:(ow-iw)/2:(oh-ih)/2,setsar=1[bottom];[top][bottom]vstack=inputs=2,format=yuv420p[v]',
+      `[0:v]crop=1920:540:0:0[top];[1:v]scale=1920:540:force_original_aspect_ratio=decrease,pad=1920:540:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration=${durationSecs}[bottom];[top][bottom]vstack=inputs=2,format=yuv420p[v]`,
       '-map', '[v]',
       '-t', String(durationSecs),
       '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
       '-r', '30',
       '-c:a', 'aac', '-b:a', '128k',
       '-ar', '44100',
-      '-ac', '2',
-      '-shortest'
+      '-ac', '2'
     ];
 
     let ffArgs;
@@ -311,8 +313,9 @@ async function createIntroWithSponsorVideo(introImageUrl, sponsorVideoUrl, outpu
       // Use sponsor's own audio
       ffArgs = [
         '-loop', '1', '-i', introImagePath,
-        '-stream_loop', '-1', '-i', sponsorPath,
+        '-i', sponsorPath,
         ...preOutputArgs,
+        '-af', 'apad',
         '-map', '1:a',
         '-y', outputPath
       ];
@@ -320,7 +323,7 @@ async function createIntroWithSponsorVideo(introImageUrl, sponsorVideoUrl, outpu
       // No audio in sponsor — use silent track so concat stays consistent
       ffArgs = [
         '-loop', '1', '-i', introImagePath,
-        '-stream_loop', '-1', '-i', sponsorPath,
+        '-i', sponsorPath,
         '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
         ...preOutputArgs,
         '-map', '2:a',
@@ -407,7 +410,7 @@ function hasAudioStream(filePath) {
 
 // Concatenate multiple clips into a single video, with intro and separators
 app.post('/concat-clips', async (req, res) => {
-  const { clipUrls, clipDurations, playlistId, playlistName, bucketName, callbackUrl, slideDuration, slideImageUrls, sponsorVideoUrl, oldVideoUrl } = req.body;
+  const { clipUrls, clipDurations, playlistId, playlistName, bucketName, callbackUrl, slideDuration, introDuration, slideImageUrls, sponsorVideoUrl, oldVideoUrl } = req.body;
 
   if (!clipUrls || !clipUrls.length || !playlistId || !bucketName) {
     return res.status(400).json({ error: 'Missing required parameters' });
@@ -484,15 +487,16 @@ app.post('/concat-clips', async (req, res) => {
     let introSlidePath = null;
     const separatorPaths = [];
 
-    // ALWAYS create intro slide (always 6 seconds)
-    const introDuration = 6;
+    // ALWAYS create intro slide — duration comes from system settings (default 6 seconds)
+    const parsedIntroDuration = parseInt(introDuration, 10);
+    const introSlideSeconds = isNaN(parsedIntroDuration) || parsedIntroDuration < 1 ? 6 : parsedIntroDuration;
     introSlidePath = path.join(tempDir, `slide_intro_${playlistId}.mp4`);
     if (sponsorVideoUrl && slideImageUrls && slideImageUrls[0]) {
-      await createIntroWithSponsorVideo(slideImageUrls[0], sponsorVideoUrl, introSlidePath, introDuration);
+      await createIntroWithSponsorVideo(slideImageUrls[0], sponsorVideoUrl, introSlidePath, introSlideSeconds);
     } else if (slideImageUrls && slideImageUrls[0]) {
-      await createSlideFromImage(slideImageUrls[0], introSlidePath, introDuration, 'intro');
+      await createSlideFromImage(slideImageUrls[0], introSlidePath, introSlideSeconds, 'intro');
     } else {
-      await createBlankSlide(introSlidePath, introDuration, 'intro');
+      await createBlankSlide(introSlidePath, introSlideSeconds, 'intro');
     }
 
     // Only create separator slides if we have separator URLs (slideImageUrls[1] onwards)
